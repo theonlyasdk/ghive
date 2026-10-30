@@ -406,6 +406,7 @@ class IssueDetailsDialog:
         self.cancel_btn.config(state=tk.NORMAL)
         self.new_comment_text.delete("1.0", tk.END)
         self.preview_text.set_markdown("")
+        self.composer_tabs.select(0)
         self._update_post_state()
         self._show_feedback("Comment posted")
         if self.on_updated:
