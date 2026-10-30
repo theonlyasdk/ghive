@@ -28,13 +28,14 @@ except ImportError:
 class MarkdownText(tk.Text):
     """Read-only or interactive text widget that renders GitHub Flavored Markdown."""
 
-    def __init__(self, parent: tk.Widget, **kwargs):
+    def __init__(self, parent: tk.Widget, auto_height: bool = True, **kwargs):
         system = platform.system().lower()
         base_family = "Segoe UI" if system == "windows" else ("Helvetica Neue" if system == "darwin" else "DejaVu Sans")
         mono_family = "Consolas" if system == "windows" else ("Menlo" if system == "darwin" else "Courier New")
 
         self.base_family = base_family
         self.mono_family = mono_family
+        self.auto_height = auto_height
         self.link_counter = 0
         self._link_callbacks: Dict[str, str] = {}
         self._images: List[tk.PhotoImage] = []
@@ -62,7 +63,8 @@ class MarkdownText(tk.Text):
         super().__init__(parent, **default_opts)
 
         self._init_tags()
-        self.bind("<Configure>", self._on_configure)
+        if self.auto_height:
+            self.bind("<Configure>", self._on_configure)
         self.after(100, self._poll_image_results)
 
     def _poll_image_results(self) -> None:
@@ -480,11 +482,13 @@ class MarkdownText(tk.Text):
 
     def _on_configure(self, event=None) -> None:
         """Handle configure/resize events to re-fit display lines."""
-        if self.winfo_width() > 50:
+        if self.auto_height and self.winfo_width() > 50:
             self.fit_height()
 
     def fit_height(self, min_lines: int = 1, max_lines: int = 500) -> None:
         """Auto-adjust height based on visual display lines so content is never scrolled internally."""
+        if not self.auto_height:
+            return
         if getattr(self, "_fitting", False):
             return
         self._fitting = True
