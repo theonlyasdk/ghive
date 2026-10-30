@@ -1,5 +1,6 @@
 """Issue details dialog with GitHub-style markdown comments and discussion."""
 
+import bisect
 import platform
 import re
 import threading
@@ -8,7 +9,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, Optional
 
 from core import ConfigManager, GHManager
-from ui.widgets import CommentCard, ErrorView, LoadingOverlay, MarkdownText
+from ui.widgets import CommentCard, ErrorView, LoadingOverlay, MarkdownText, Tooltip
 from ui.widgets.comment_card import author_badge, format_timestamp, was_edited
 
 COMMENT_PAGE_SIZE = 30
@@ -40,6 +41,8 @@ class IssueDetailsDialog:
         self._comment_limit = COMMENT_PAGE_SIZE
         self._current_timeline: Optional[tuple] = None
         self._last_normal_geometry = ""
+        self._issue_numbers: Optional[list] = None
+        self._numbers_loading = False
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title(f"Issue #{issue_number} - {repo}")
@@ -49,6 +52,7 @@ class IssueDetailsDialog:
 
         self._create_widgets()
         self._load_details()
+        self._load_issue_numbers()
 
         self.dialog.update_idletasks()
         saved_geometry = self.config.get("ui", "issue_dialog_geometry", "")
@@ -63,6 +67,8 @@ class IssueDetailsDialog:
 
         self.dialog.protocol("WM_DELETE_WINDOW", self._request_close)
         self.dialog.bind("<Escape>", self._on_escape)
+        self.dialog.bind("<Alt-Left>", self._on_prev_shortcut)
+        self.dialog.bind("<Alt-Right>", self._on_next_shortcut)
         self.dialog.bind("<Configure>", self._on_dialog_configure, add="+")
 
     # ------------------------------------------------------------------
@@ -106,6 +112,26 @@ class IssueDetailsDialog:
             highlightthickness=0,
         )
         self.state_badge.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.next_btn = ttk.Button(
+            header,
+            text="→",
+            width=3,
+            state=tk.DISABLED,
+            command=lambda: self._navigate(1),
+        )
+        self.next_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        Tooltip(self.next_btn, "Next issue (Alt+Right)")
+
+        self.prev_btn = ttk.Button(
+            header,
+            text="←",
+            width=3,
+            state=tk.DISABLED,
+            command=lambda: self._navigate(-1),
+        )
+        self.prev_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        Tooltip(self.prev_btn, "Previous issue (Alt+Left)")
 
         # Subtitle meta row
         self.meta_lbl = tk.Label(container, text="", font=("Segoe UI", 9), fg="#57606a", anchor=tk.W)
@@ -509,6 +535,7 @@ class IssueDetailsDialog:
 
         if feedback:
             self._show_feedback(feedback)
+        self._update_nav_buttons()
         if not self._initial_focus_done:
             self._initial_focus_done = True
             self.canvas.focus_set()
@@ -777,6 +804,96 @@ class IssueDetailsDialog:
     def _open_web(self) -> None:
         url = getattr(self, "data", {}).get("url") or f"https://github.com/{self.repo}/issues/{self.issue_number}"
         self.gh_manager.open_in_browser(url)
+
+    # ------------------------------------------------------------------
+    # Issue navigation
+    # ------------------------------------------------------------------
+    def _load_issue_numbers(self) -> None:
+        if self._numbers_loading or self._issue_numbers is not None:
+            return
+        self._numbers_loading = True
+
+        def _worker():
+            try:
+                numbers = self.gh_manager.issues.issue_numbers(self.repo)
+            except Exception:
+                numbers = None
+            self._deliver(lambda: self._on_issue_numbers(numbers))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_issue_numbers(self, numbers: Optional[list]) -> None:
+        self._numbers_loading = False
+        if numbers is None:
+            return
+        self._issue_numbers = numbers
+        self._update_nav_buttons()
+
+    def _neighbor(self, direction: int) -> Optional[int]:
+        numbers = self._issue_numbers
+        if not numbers:
+            return None
+        index = bisect.bisect_left(numbers, self.issue_number)
+        if index < len(numbers) and numbers[index] == self.issue_number:
+            target = index + direction
+            return numbers[target] if 0 <= target < len(numbers) else None
+        if direction < 0:
+            return numbers[index - 1] if index > 0 else None
+        return numbers[index] if index < len(numbers) else None
+
+    def _update_nav_buttons(self) -> None:
+        if self._issue_numbers is None:
+            self.prev_btn.config(state=tk.DISABLED)
+            self.next_btn.config(state=tk.DISABLED)
+            return
+        self.prev_btn.config(state=tk.NORMAL if self._neighbor(-1) is not None else tk.DISABLED)
+        self.next_btn.config(state=tk.NORMAL if self._neighbor(1) is not None else tk.DISABLED)
+
+    def _navigate(self, direction: int) -> None:
+        if self._posting:
+            self._show_feedback("Wait for the comment to finish posting", is_error=True)
+            return
+        if self._issue_numbers is None:
+            self._load_issue_numbers()
+            self._show_feedback("Loading issue list…")
+            return
+        target = self._neighbor(direction)
+        if target is None:
+            return
+        if self._has_draft():
+            if not messagebox.askyesno(
+                "Discard comment?",
+                "You have an unsent comment. Discard it and switch issues?",
+                parent=self.dialog,
+            ):
+                return
+        self._go_to_issue(target)
+
+    def _go_to_issue(self, number: int) -> None:
+        if number == self.issue_number:
+            return
+        self.issue_number = number
+        self._comment_limit = COMMENT_PAGE_SIZE
+        self._current_timeline = None
+        self._initial_focus_done = False
+        self.data = {}
+        self.dialog.title(f"Issue #{number} - {self.repo}")
+        self.title_lbl.config(text=f"#{number} Loading...")
+        self.meta_lbl.config(text="")
+        self._render_details({})
+        for widget in self.timeline_frame.winfo_children():
+            widget.destroy()
+        self.canvas.yview_moveto(0.0)
+        self._update_nav_buttons()
+        self._load_details()
+
+    def _on_prev_shortcut(self, event=None) -> str:
+        self._navigate(-1)
+        return "break"
+
+    def _on_next_shortcut(self, event=None) -> str:
+        self._navigate(1)
+        return "break"
 
     # ------------------------------------------------------------------
     # Window / feedback

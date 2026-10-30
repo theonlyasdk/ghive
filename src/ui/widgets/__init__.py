@@ -10,6 +10,7 @@ from .placeholder_entry import PlaceholderEntry
 from .search_entry import SearchEntry
 from .status_bar import StatusBar
 from .table_utils import apply_sort_indicator, set_menu_item_state, set_menu_items_state
+from .tooltip import Tooltip
 
 __all__ = [
     "SearchEntry",
@@ -21,6 +22,7 @@ __all__ = [
     "MarkdownText",
     "CommentCard",
     "Avatar",
+    "Tooltip",
     "apply_sort_indicator",
     "set_menu_item_state",
     "set_menu_items_state",

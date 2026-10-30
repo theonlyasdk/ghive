@@ -66,6 +66,31 @@ class GHIssues:
         data = self.executor.run_json(args)
         return data if isinstance(data, list) else []
 
+    def issue_numbers(self, repo: str, limit: int = 1000) -> List[int]:
+        """Return sorted issue numbers (open and closed) for a repository."""
+        args = [
+            "issue",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "all",
+            "--limit",
+            str(limit),
+            "--json",
+            "number",
+        ]
+        data = self.executor.run_json(args)
+        numbers = set()
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                numbers.add(int(item["number"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return sorted(numbers)
+
     def view_issue(self, repo: str, number: int) -> Dict[str, Any]:
         """View full details of an issue including body and comments."""
         args = [
