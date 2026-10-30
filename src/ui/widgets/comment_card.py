@@ -5,7 +5,43 @@ import tkinter as tk
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from ui.widgets.avatar import Avatar
 from ui.widgets.markdown_text import MarkdownText
+
+
+_ASSOCIATION_BADGES = {
+    "OWNER": "Owner",
+    "MEMBER": "Member",
+    "COLLABORATOR": "Collaborator",
+    "CONTRIBUTOR": "Contributor",
+    "FIRST_TIMER": "First timer",
+    "FIRST_TIME_CONTRIBUTOR": "First-time contributor",
+}
+
+
+def author_badge(
+    author: str,
+    association: Optional[str] = None,
+    opener: str = "",
+    repo_owner: str = "",
+    is_opener: bool = False,
+) -> Optional[str]:
+    """Resolve a GitHub-style badge for an issue/comment author."""
+    login = (author or "").strip()
+    if "[bot]" in login.lower() or login.lower().endswith("-bot"):
+        return "Bot"
+
+    label = _ASSOCIATION_BADGES.get((association or "").upper())
+    if label:
+        return label
+
+    if is_opener:
+        return "Owner" if login == repo_owner else "Author"
+    if login == repo_owner:
+        return "Owner"
+    if login == opener:
+        return "Author"
+    return None
 
 
 def format_timestamp(value: str) -> str:
@@ -108,10 +144,14 @@ class CommentCard(tk.Frame):
         header_frame = tk.Frame(self, background="#f6f8fa", padx=12, pady=8)
         header_frame.pack(fill=tk.X, side=tk.TOP)
 
+        avatar = Avatar(header_frame, login=self.author, size=32, background="#f6f8fa")
+        avatar.pack(side=tk.LEFT, padx=(0, 10))
+        header_widgets = [header_frame, avatar]
+
         # Left: Author & date
         left_box = tk.Frame(header_frame, background="#f6f8fa")
         left_box.pack(side=tk.LEFT)
-        header_widgets = [header_frame, left_box]
+        header_widgets.append(left_box)
 
         author_lbl = tk.Label(
             left_box,

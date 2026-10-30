@@ -1,6 +1,7 @@
 """Issue details dialog with GitHub-style markdown comments and discussion."""
 
 import platform
+import re
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -8,7 +9,9 @@ from typing import Any, Callable, Dict, Optional
 
 from core import ConfigManager, GHManager
 from ui.widgets import CommentCard, ErrorView, LoadingOverlay, MarkdownText
-from ui.widgets.comment_card import format_timestamp, was_edited
+from ui.widgets.comment_card import author_badge, format_timestamp, was_edited
+
+COMMENT_PAGE_SIZE = 30
 
 
 class IssueDetailsDialog:
@@ -34,6 +37,9 @@ class IssueDetailsDialog:
         self._load_token = 0
         self._feedback_after_id: Optional[str] = None
         self._initial_focus_done = False
+        self._comment_limit = COMMENT_PAGE_SIZE
+        self._current_timeline: Optional[tuple] = None
+        self._last_normal_geometry = ""
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title(f"Issue #{issue_number} - {repo}")
@@ -44,20 +50,11 @@ class IssueDetailsDialog:
         self._create_widgets()
         self._load_details()
 
-        # Center relative to parent
         self.dialog.update_idletasks()
-        try:
-            pw = parent.winfo_width()
-            ph = parent.winfo_height()
-            px = parent.winfo_rootx()
-            py = parent.winfo_rooty()
-            dw = 760
-            dh = 700
-            cx = px + (pw // 2) - (dw // 2)
-            cy = py + (ph // 2) - (dh // 2)
-            self.dialog.geometry(f"{dw}x{dh}+{max(0, cx)}+{max(0, cy)}")
-        except Exception:
-            pass
+        saved_geometry = self.config.get("ui", "issue_dialog_geometry", "")
+        saved_state = self.config.get("ui", "issue_dialog_state", "normal")
+        if not self._restore_geometry(saved_geometry, saved_state):
+            self._center_on_parent()
 
         try:
             self.dialog.grab_set()
@@ -112,7 +109,10 @@ class IssueDetailsDialog:
 
         # Subtitle meta row
         self.meta_lbl = tk.Label(container, text="", font=("Segoe UI", 9), fg="#57606a", anchor=tk.W)
-        self.meta_lbl.pack(fill=tk.X, pady=(0, 10))
+        self.meta_lbl.pack(fill=tk.X, pady=(0, 4))
+
+        self.details_frame = ttk.Frame(container)
+        self.details_frame.pack(fill=tk.X, pady=(0, 6))
 
         # Bottom action bar (packed before the timeline so it stays visible)
         btn_bar = ttk.Frame(container)
@@ -120,6 +120,10 @@ class IssueDetailsDialog:
 
         ttk.Button(btn_bar, text="Close", command=self._request_close, width=10).pack(side=tk.RIGHT)
         ttk.Button(btn_bar, text="Open in Browser", command=self._open_web, width=14).pack(side=tk.RIGHT, padx=6)
+
+        self.close_menu = tk.Menu(self.dialog, tearoff=0)
+        self.close_menu.add_command(label="Close as completed", command=lambda: self._close_issue("completed"))
+        self.close_menu.add_command(label="Close as not planned", command=lambda: self._close_issue("not planned"))
 
         self.toggle_state_btn = ttk.Button(btn_bar, text="Toggle State", command=self._toggle_state, width=14)
         self.toggle_state_btn.pack(side=tk.LEFT)
@@ -477,7 +481,7 @@ class IssueDetailsDialog:
         state = data.get("state", "OPEN").upper()
         if state == "OPEN":
             self.state_badge.config(text="Open", fg="#1a7f37", background="#dafbe1")
-            self.toggle_state_btn.config(text="Close Issue", style="Danger.TButton")
+            self.toggle_state_btn.config(text="Close Issue ▾", style="Danger.TButton")
         else:
             self.state_badge.config(text="Closed", fg="#8250df", background="#f8eefc")
             self.toggle_state_btn.config(text="Reopen Issue", style="TButton")
@@ -486,17 +490,15 @@ class IssueDetailsDialog:
         created = data.get("createdAt", "")
         comments = data.get("comments") or []
         num_comments = len(comments)
-        labels = [lbl.get("name", "") for lbl in data.get("labels", []) if isinstance(lbl, dict)]
         state_reason = (data.get("stateReason") or "").replace("_", " ").lower()
 
         comment_label = f"{num_comments} comment" if num_comments == 1 else f"{num_comments} comments"
         meta = f"@{opener} opened this issue {format_timestamp(created)} • {comment_label}"
-        if labels:
-            meta += f" • Labels: {', '.join(labels)}"
         if state != "OPEN" and state_reason:
             meta += f" • Closed as {state_reason}"
         self.meta_lbl.config(text=meta)
 
+        self._render_details(data)
         self._render_timeline(opener, created, data.get("body") or "", comments)
 
         self.dialog.update_idletasks()
@@ -530,15 +532,80 @@ class IssueDetailsDialog:
     # ------------------------------------------------------------------
     # Timeline
     # ------------------------------------------------------------------
+    @staticmethod
+    def _contrast_text(color: str) -> str:
+        value = (color or "").lstrip("#")
+        if len(value) == 3:
+            value = "".join(ch * 2 for ch in value)
+        try:
+            red = int(value[0:2], 16)
+            green = int(value[2:4], 16)
+            blue = int(value[4:6], 16)
+        except (ValueError, IndexError):
+            return "#1f2328"
+        luminance = 0.299 * red + 0.587 * green + 0.114 * blue
+        return "#1f2328" if luminance > 150 else "#ffffff"
+
+    def _render_details(self, data: Dict[str, Any]) -> None:
+        for widget in self.details_frame.winfo_children():
+            widget.destroy()
+
+        for label in data.get("labels") or []:
+            if not isinstance(label, dict):
+                continue
+            name = label.get("name") or ""
+            if not name:
+                continue
+            color = str(label.get("color") or "d0d7de").lstrip("#")
+            if not re.fullmatch(r"[0-9a-fA-F]{3}|[0-9a-fA-F]{6}", color):
+                color = "d0d7de"
+            chip = tk.Label(
+                self.details_frame,
+                text=name,
+                font=("Segoe UI", 8, "bold"),
+                fg=self._contrast_text(color),
+                bg=f"#{color}",
+                padx=8,
+                pady=2,
+            )
+            chip.pack(side=tk.LEFT, padx=(0, 6))
+
+        assignees = data.get("assignees") or []
+        names = [a.get("login", "") for a in assignees if isinstance(a, dict) and a.get("login")]
+        if names:
+            tk.Label(
+                self.details_frame,
+                text="Assigned to " + ", ".join(f"@{name}" for name in names),
+                font=("Segoe UI", 9),
+                fg="#57606a",
+            ).pack(side=tk.LEFT, padx=(6, 0))
+
     def _render_timeline(self, opener: str, created: str, body: str, comments: list) -> None:
         for widget in self.timeline_frame.winfo_children():
             widget.destroy()
+
+        comments = list(comments or [])
+        self._current_timeline = (opener, created, body, comments)
+        total = len(comments)
+        limit = max(COMMENT_PAGE_SIZE, self._comment_limit)
+        if total > limit:
+            hidden = total - limit
+            visible_comments = comments[hidden:]
+        else:
+            hidden = 0
+            visible_comments = comments
 
         repo_owner = self.repo.split("/")[0] if "/" in self.repo else ""
         issue_url = getattr(self, "data", {}).get("url") or f"https://github.com/{self.repo}/issues/{self.issue_number}"
 
         # 1. Opener Card (Issue Description)
-        opener_badge = "Owner" if opener == repo_owner else "Author"
+        opener_badge = author_badge(
+            opener,
+            self.data.get("authorAssociation"),
+            opener=opener,
+            repo_owner=repo_owner,
+            is_opener=True,
+        )
         desc_card = CommentCard(
             self.timeline_frame,
             author=opener,
@@ -556,16 +623,42 @@ class IssueDetailsDialog:
         )
         desc_card.pack(fill=tk.X, expand=True, pady=(0, 12))
 
+        if hidden:
+            banner = tk.Frame(
+                self.timeline_frame,
+                background="#ffffff",
+                highlightbackground="#d0d7de",
+                highlightthickness=1,
+            )
+            banner.pack(fill=tk.X, pady=(0, 12))
+            tk.Label(
+                banner,
+                text=f"Showing the latest {len(visible_comments)} of {total} comments.",
+                font=("Segoe UI", 9),
+                fg="#57606a",
+                bg="#ffffff",
+                anchor=tk.W,
+                padx=14,
+                pady=10,
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            step = min(hidden, COMMENT_PAGE_SIZE)
+            ttk.Button(
+                banner,
+                text=f"Load {step} earlier comment{'s' if step != 1 else ''}",
+                command=self._load_more_comments,
+            ).pack(side=tk.RIGHT, padx=12, pady=8)
+
         # 2. Subsequent Comments
-        for c in comments:
+        for c in visible_comments:
             c_author = c.get("author", {}).get("login", "unknown") if isinstance(c.get("author"), dict) else "unknown"
             c_body = c.get("body", "")
 
-            badge = None
-            if c_author == repo_owner:
-                badge = "Owner"
-            elif c_author == opener:
-                badge = "Author"
+            badge = author_badge(
+                c_author,
+                c.get("authorAssociation"),
+                opener=opener,
+                repo_owner=repo_owner,
+            )
 
             card = CommentCard(
                 self.timeline_frame,
@@ -584,7 +677,7 @@ class IssueDetailsDialog:
             )
             card.pack(fill=tk.X, expand=True, pady=(0, 12))
 
-        if not comments:
+        if total == 0:
             empty = tk.Frame(
                 self.timeline_frame,
                 background="#ffffff",
@@ -606,26 +699,55 @@ class IssueDetailsDialog:
         self.dialog.update_idletasks()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
+    def _load_more_comments(self) -> None:
+        if not self._current_timeline:
+            return
+        self._comment_limit += COMMENT_PAGE_SIZE
+        opener, created, body, comments = self._current_timeline
+        self._render_timeline(opener, created, body, comments)
+        self.dialog.update_idletasks()
+        self.canvas.yview_moveto(0.0)
+
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
     def _toggle_state(self) -> None:
         state = self.data.get("state", "OPEN").upper()
         if state == "OPEN":
-            if self.config.get("confirmations", "confirm_close_issue", True):
-                if not messagebox.askyesno("Confirm Close", f"Close issue #{self.issue_number}?", parent=self.dialog):
-                    return
-            action = self.gh_manager.issues.close_issue
-            message = "Issue closed"
+            self._show_close_menu()
         else:
-            action = self.gh_manager.issues.reopen_issue
-            message = "Issue reopened"
+            self._run_state_action(
+                lambda: self.gh_manager.issues.reopen_issue(self.repo, self.issue_number),
+                "Issue reopened",
+            )
 
+    def _show_close_menu(self) -> None:
+        try:
+            x = self.toggle_state_btn.winfo_rootx()
+            y = self.toggle_state_btn.winfo_rooty() + self.toggle_state_btn.winfo_height()
+            self.close_menu.tk_popup(x, y)
+        finally:
+            self.close_menu.grab_release()
+
+    def _close_issue(self, reason: str) -> None:
+        if self.config.get("confirmations", "confirm_close_issue", True):
+            if not messagebox.askyesno(
+                "Confirm Close",
+                f"Close issue #{self.issue_number} as {reason}?",
+                parent=self.dialog,
+            ):
+                return
+        self._run_state_action(
+            lambda: self.gh_manager.issues.close_issue(self.repo, self.issue_number, reason),
+            f"Issue closed as {reason}",
+        )
+
+    def _run_state_action(self, action: Callable[[], None], message: str) -> None:
         self.toggle_state_btn.config(state=tk.DISABLED)
 
         def _worker():
             try:
-                action(self.repo, self.issue_number)
+                action()
             except Exception as e:
                 err = str(e)
                 self._deliver(lambda: self._on_state_error(err))
@@ -677,6 +799,7 @@ class IssueDetailsDialog:
                 parent=self.dialog,
             ):
                 return
+        self._save_geometry()
         self.dialog.destroy()
 
     def _on_escape(self, event=None) -> str:
@@ -702,6 +825,72 @@ class IssueDetailsDialog:
     def _on_dialog_configure(self, event=None) -> None:
         if event is not None and event.widget is self.dialog:
             self.title_lbl.config(wraplength=max(240, event.width - 140))
+            try:
+                if self.dialog.state() == "normal":
+                    geometry = self.dialog.geometry()
+                    if geometry and geometry != "1x1+0+0":
+                        self._last_normal_geometry = geometry
+            except tk.TclError:
+                pass
+
+    def _restore_geometry(self, geometry: str, state: str) -> bool:
+        match = re.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$", geometry or "")
+        if not match:
+            return False
+
+        width = int(match.group(1))
+        height = int(match.group(2))
+        x = int(match.group(3))
+        y = int(match.group(4))
+        screen_width = self.dialog.winfo_screenwidth()
+        screen_height = self.dialog.winfo_screenheight()
+
+        width = max(620, min(width, screen_width))
+        height = max(640, min(height, screen_height))
+        x = max(0, min(x, max(0, screen_width - 200)))
+        y = max(0, min(y, max(0, screen_height - 200)))
+
+        normalized = f"{width}x{height}+{x}+{y}"
+        self.dialog.geometry(normalized)
+        self._last_normal_geometry = normalized
+        if state == "zoomed":
+            try:
+                self.dialog.state("zoomed")
+            except tk.TclError:
+                pass
+        return True
+
+    def _center_on_parent(self) -> None:
+        try:
+            parent = self.parent
+            pw = parent.winfo_width()
+            ph = parent.winfo_height()
+            px = parent.winfo_rootx()
+            py = parent.winfo_rooty()
+            dw = 760
+            dh = 700
+            cx = px + (pw // 2) - (dw // 2)
+            cy = py + (ph // 2) - (dh // 2)
+            geometry = f"{dw}x{dh}+{max(0, cx)}+{max(0, cy)}"
+            self.dialog.geometry(geometry)
+            self._last_normal_geometry = geometry
+        except Exception:
+            pass
+
+    def _save_geometry(self) -> None:
+        try:
+            state = "zoomed" if self.dialog.state() == "zoomed" else "normal"
+            geometry = self._last_normal_geometry or self.dialog.geometry()
+            if geometry and geometry != "1x1+0+0":
+                self.config.update(
+                    "ui",
+                    {
+                        "issue_dialog_geometry": geometry,
+                        "issue_dialog_state": state,
+                    },
+                )
+        except Exception:
+            pass
 
     def _on_mousewheel(self, event) -> None:
         try:

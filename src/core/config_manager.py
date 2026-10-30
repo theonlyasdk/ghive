@@ -50,6 +50,8 @@ class ConfigManager:
                 "window_geometry": "",
                 "window_state": "normal",
                 "last_tab": "Repositories",
+                "issue_dialog_geometry": "",
+                "issue_dialog_state": "normal",
             },
         }
 
@@ -114,6 +116,10 @@ class ConfigManager:
             ui["window_state"] = "normal"
         if not isinstance(ui.get("last_tab"), str):
             ui["last_tab"] = "Repositories"
+        if not isinstance(ui.get("issue_dialog_geometry"), str):
+            ui["issue_dialog_geometry"] = ""
+        if ui.get("issue_dialog_state") not in ("normal", "zoomed"):
+            ui["issue_dialog_state"] = "normal"
 
     def _deep_merge(self, base: dict, update: dict) -> None:
         """Recursively merge values from update into base."""

@@ -1,5 +1,6 @@
 """Reusable UI widgets for ghive."""
 
+from .avatar import Avatar
 from .comment_card import CommentCard
 from .empty_state import EmptyState
 from .error_view import ErrorView
@@ -19,6 +20,7 @@ __all__ = [
     "ErrorView",
     "MarkdownText",
     "CommentCard",
+    "Avatar",
     "apply_sort_indicator",
     "set_menu_item_state",
     "set_menu_items_state",
